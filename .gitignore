@@ -1,0 +1,8 @@
+.env
+.streamlit/secrets.toml
+figure/
+.cache/
+__pycache__/
+.venv/
+.ipynb_checkpoints/
+/DEVIR_TESLIM.md

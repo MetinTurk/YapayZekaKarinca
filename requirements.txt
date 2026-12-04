@@ -1,0 +1,3 @@
+streamlit>=1.56,<2
+folium>=0.20
+matplotlib>=3.8
