@@ -1,0 +1,35 @@
+{
+  "captured_at": "2026-12-04T18:35:15+03:00",
+  "application": "http://localhost:8501/",
+  "data_source": "Google Places API (New) ve Google Routes API; yerel önbellek",
+  "parameters": {
+    "alpha": 1.0,
+    "beta": 2.0,
+    "evaporation": 0.2,
+    "ants": 30,
+    "iterations": 100,
+    "seed": 42
+  },
+  "screenshots": [
+    {
+      "file": "01-canli-rota.jpg",
+      "description": "Canlı Google rota sonucu: 19,70 km matris, 24,61 km güzergâh, 15 durak, 1 sa 38 dk.",
+      "sha256": "a8bc6bb461a384bb404c65fbfc6f7261d3c498ccc4bdaf94735cac957b2c02ef"
+    },
+    {
+      "file": "02-yakinsama.jpg",
+      "description": "Gerçek Google matrisinde 100 iterasyon boyunca bulunan en iyi mesafe.",
+      "sha256": "df25ff6d4f3446a0940f43f1d34f313becc832ebc1eba74e82fb7fe9eddc16e1"
+    },
+    {
+      "file": "03-google-konumlar.jpg",
+      "description": "Google Places adları, adresleri ve koordinatları; tablodaki görünür bölüm.",
+      "sha256": "db026ed44361a9b1a4bbd9669cb2884eae3a7b101eba46ef4a78fcb38ac86100"
+    },
+    {
+      "file": "04-google-matris.jpg",
+      "description": "Yönlü Google sürüş matrisi; ekranda tablonun görünür bölümü.",
+      "sha256": "542638ca7208d585d181d7d56a94546dbb2530714481979e89f2303df492b5e2"
+    }
+  ]
+}

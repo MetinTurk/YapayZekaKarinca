@@ -14,7 +14,8 @@ Temel fikir:
 """
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import isfinite
+from math import exp, isfinite, log
+from numbers import Real
 from random import Random
 
 # Mesafesi 0 olan iki durak (aynı yol noktasına düşenler) için 1/0 hatasını önleyen alt sınır.
@@ -47,19 +48,31 @@ def route_distance(route: Sequence[int], distances: Sequence[Sequence[float]]) -
     return sum(distances[origin][destination] for origin, destination in zip(route, route[1:]))
 
 
-def _validate(distances: Sequence[Sequence[float]], p: ACOParameters) -> None:
+def validate_distances(distances: Sequence[Sequence[float]]) -> None:
     """Hatalı girdilerde algoritmayı başlatmadan anlaşılır bir hata verir."""
+    if not isinstance(distances, Sequence) or isinstance(distances, (str, bytes)):
+        raise ValueError("Mesafe matrisi sayısal satırlardan oluşmalı.")
     size = len(distances)
-    if size < 2 or any(len(row) != size for row in distances):
+    if size < 2 or any(not isinstance(row, Sequence) or isinstance(row, (str, bytes)) or len(row) != size for row in distances):
         raise ValueError("Mesafe matrisi en az iki durağı olan kare bir matris olmalı.")
-    if any(not isfinite(value) or value < 0 for row in distances for value in row):
+    if any(isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value < 0 for row in distances for value in row):
         raise ValueError("Mesafeler sonlu ve negatif olmayan değerler olmalı.")
     if any(distances[index][index] != 0 for index in range(size)):
         raise ValueError("Mesafe matrisinin köşegeni sıfır olmalı.")
-    if any(not isfinite(value) or value < 0 for value in (p.alpha, p.beta)):
+    if not isfinite(sum(sum(row) for row in distances)):
+        raise ValueError("Mesafelerin toplamı hesaplanabilir sınırı aşıyor.")
+
+
+def _validate(distances: Sequence[Sequence[float]], p: ACOParameters) -> None:
+    validate_distances(distances)
+    if any(isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value < 0 for value in (p.alpha, p.beta)):
         raise ValueError("Alpha ve beta sonlu ve negatif olmayan değerler olmalı.")
-    if not 0 < p.evaporation < 1 or p.ants < 1 or p.iterations < 1:
+    if isinstance(p.evaporation, bool) or not isinstance(p.evaporation, Real) or not isfinite(p.evaporation) or not 0 < p.evaporation < 1:
+        raise ValueError("Buharlaşma sonlu ve 0 ile 1 arasında olmalı.")
+    if any(type(value) is not int or value < 1 for value in (p.ants, p.iterations)):
         raise ValueError("Buharlaşma 0 ile 1 arasında, karınca ve iterasyon sayıları pozitif olmalı.")
+    if type(p.seed) is not int:
+        raise ValueError("Rastgelelik tohumu tam sayı olmalı.")
 
 
 def optimize_open_route(
@@ -78,6 +91,9 @@ def optimize_open_route(
     pheromone = [[1 / max(average_leg * size, MIN_DISTANCE)] * size for _ in stops]
     # Görünürlük (yakınlık) = 1 / mesafe. Mesafeler değişmediği için bir kez hesaplanır.
     closeness = [[1 / max(distance, MIN_DISTANCE) for distance in row] for row in distances]
+    # Logaritmik ağırlıkları en büyüğe göre ölçeklemek aynı olasılıkları korur;
+    # büyük alpha/beta değerlerinin taşmasını veya tüm ağırlıkları sıfırlamasını önler.
+    exponent_scale = max(p.alpha, p.beta, 1.0)
 
     best_route: tuple[int, ...] = ()
     best_distance = float("inf")
@@ -94,14 +110,14 @@ def optimize_open_route(
 
             while unvisited:
                 # Gidilebilecek her durağın ağırlığı: feromon^alpha * yakınlık^beta
-                weights = [
-                    pheromone[current][target] ** p.alpha * closeness[current][target] ** p.beta
+                scores = [
+                    (p.alpha / exponent_scale) * log(pheromone[current][target])
+                    + (p.beta / exponent_scale) * log(closeness[current][target])
                     for target in unvisited
                 ]
-                if sum(weights) > 0:
-                    target = random.choices(unvisited, weights)[0]  # ağırlıkla orantılı seçim
-                else:  # çok büyük alpha/beta ile sayılar sıfıra yuvarlanırsa eşit şansla seç
-                    target = random.choice(unvisited)
+                highest = max(scores)
+                weights = [exp((score - highest) * exponent_scale) for score in scores]
+                target = random.choices(unvisited, weights)[0]
                 route.append(target)
                 unvisited.remove(target)
                 current = target

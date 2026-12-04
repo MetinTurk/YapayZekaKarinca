@@ -5,4 +5,5 @@ figure/
 __pycache__/
 .venv/
 .ipynb_checkpoints/
+output/
 /DEVIR_TESLIM.md

@@ -4,7 +4,7 @@ Veri kaynağı iki modludur:
   * Örnek veri: yapay mesafelerle ACO akışını gösterir, Google anahtarı gerekmez.
   * Canlı Google Maps: koordinatlar Places API'den, yol mesafeleri Routes API'den gelir.
     Gelen veri yerel önbelleğe yazılır (live_cache.py), böylece günlük kota harcanmaz.
-Harita her iki modda da OpenStreetMap karoları üzerinde (folium/Leaflet) çizilir.
+Canlı harita OpenStreetMap karoları üzerinde, örnek rota şematik olarak çizilir.
 """
 import json
 from dataclasses import dataclass
@@ -26,6 +26,7 @@ from google_maps import (
     decode_polyline,
     fetch_place_location,
     read_api_key,
+    validate_places,
 )
 
 
@@ -34,7 +35,7 @@ LOCATIONS = json.loads((ROOT / "locations.json").read_text(encoding="utf-8"))
 PLACE_IDS = [stop["place_id"] for stop in LOCATIONS]
 DEMO = "Örnek veri"
 LIVE = "Canlı Google Maps"
-GOOGLE_ERRORS = (HTTPError, URLError, TimeoutError, ValueError, KeyError)
+GOOGLE_ERRORS = (HTTPError, URLError, TimeoutError, ValueError, KeyError, TypeError, OSError)
 GREEN = "#12634F"
 
 
@@ -47,6 +48,7 @@ class Run:
     distances: list[list[int]]
     driving_route: DrivingRoute | None = None
     driving_error: str = ""
+    places: list[dict] | None = None
 
 
 def format_km(meters: float) -> str:
@@ -76,6 +78,10 @@ def google_error(error: Exception) -> str:
         return "Google’a bağlanılamadı. İnternet bağlantısını kontrol et."
     if isinstance(error, KeyError):
         return "Google yanıtında rota için gerekli alanlar eksik."
+    if isinstance(error, TypeError):
+        return "Google yanıtının veya önbellekteki verinin biçimi geçersiz. Google verisini yeniden çekmeyi dene."
+    if isinstance(error, OSError):
+        return "Yerel yapılandırma veya Google önbelleği okunamadı/yazılamadı. Dosya izinlerini ve boş disk alanını kontrol et."
     return str(error)
 
 
@@ -103,10 +109,12 @@ def convergence_chart(run: Run) -> alt.LayerChart:
     """İterasyona göre "şimdiye kadarki en iyi mesafe" çizgisi. Hiç yükselmez, sadece düşer."""
     distances = run.result.best_by_iteration
     data = [{"İterasyon": i, "Mesafe (km)": value / 1000} for i, value in enumerate(distances, start=1)]
+    minimum, maximum = min(distances) / 1000, max(distances) / 1000
+    margin = max((maximum - minimum) * 0.05, maximum * 0.01, 0.001)
     point = alt.selection_point(nearest=True, on="pointerover", fields=["İterasyon"], empty=False)
     base = alt.Chart(alt.Data(values=data)).encode(
-        x=alt.X("İterasyon:Q", axis=alt.Axis(tickMinStep=1), scale=alt.Scale(zero=False)),
-        y=alt.Y("Mesafe (km):Q", scale=alt.Scale(zero=False)),
+        x=alt.X("İterasyon:Q", axis=alt.Axis(tickMinStep=1), scale=alt.Scale(domain=[1, max(2, len(data))], nice=False)),
+        y=alt.Y("Mesafe (km):Q", scale=alt.Scale(domain=[max(0, minimum - margin), maximum + margin], nice=False)),
         tooltip=["İterasyon:Q", alt.Tooltip("Mesafe (km):Q", format=".3f")],
     )
     line = base.mark_line(color=GREEN, strokeWidth=3, interpolate="step-after", point=len(data) == 1)
@@ -126,7 +134,8 @@ def route_map_html(route: tuple[int, ...], places: list[dict], driving: DrivingR
     line = decode_polyline(driving.polyline) if driving and driving.polyline else stops
 
     osm_map = folium.Map(tiles="OpenStreetMap", zoom_control=True)
-    folium.PolyLine(line, color=GREEN, weight=5, opacity=0.85).add_to(osm_map)
+    road_available = bool(driving and driving.polyline)
+    folium.PolyLine(line, color=GREEN, weight=5, opacity=0.85, dash_array=None if road_available else "7, 9").add_to(osm_map)
     for step, (index, point) in enumerate(zip(route, stops), start=1):
         circle = (
             f'<div style="background:{GREEN};color:#fff;border:2px solid #fff;border-radius:50%;'
@@ -138,7 +147,7 @@ def route_map_html(route: tuple[int, ...], places: list[dict], driving: DrivingR
             tooltip=escape(f"{step}. {LOCATIONS[index]['name']}"),
             icon=folium.DivIcon(html=circle, icon_size=(26, 26), icon_anchor=(13, 13)),
         ).add_to(osm_map)
-    osm_map.fit_bounds(line, padding=(24, 24))
+    osm_map.fit_bounds(line + stops, padding=(24, 24))
     return osm_map.get_root().render()
 
 
@@ -168,24 +177,27 @@ def ensure_places(api_key: str) -> list[dict]:
     if "places" not in data:
         with st.spinner("Mekân adresleri ve koordinatları alınıyor…"):
             places = [fetch_place_location(place_id, api_key) for place_id in PLACE_IDS]
+            validate_places(places, len(PLACE_IDS))
         data = live_cache.save(PLACE_IDS, places=places)
     return data["places"]
 
 
 def run_live(parameters: ACOParameters, api_key: str) -> Run:
     """Canlı mod: koordinat ve matrisi önbellekten (yoksa Google'dan) alır, ACO'yu çalıştırır."""
-    ensure_places(api_key)
+    places = ensure_places(api_key)
     with st.spinner("Google’dan yönlü sürüş mesafeleri alınıyor…"):
         distances = live_cache.ensure_matrix(PLACE_IDS, api_key)
     data = live_cache.load(PLACE_IDS)
 
     result = optimize_open_route(distances, parameters)
-    run = Run(result, parameters, distances)
+    run = Run(result, parameters, distances, places=places)
 
     # Bulunan sıra için Google'dan sürüş güzergâhı (süre ve yol çizgisi) alınır.
     route_ids = [PLACE_IDS[index] for index in result.route]
     run.driving_route = live_cache.get_route(data, route_ids)
-    if run.driving_route is None:
+    if run.driving_route is None and not api_key:
+        run.driving_error = "Matris önbellekten hesaplandı. Bu sıranın yol çizgisi ve süresi için Google API anahtarı gerekli."
+    elif run.driving_route is None:
         try:
             with st.spinner("Sürüş güzergâhı ve tahmini süre alınıyor…"):
                 run.driving_route = compute_ordered_route(route_ids, api_key)
@@ -209,10 +221,14 @@ def display_result(run: Run, source: str, places: list[dict] | None) -> None:
     elif driving:
         duration = format_duration(driving.duration_seconds)
 
-    distance, time, stops = st.columns(3)
+    metrics = st.columns(4 if driving else 3)
+    distance, time, stops = metrics[:3]
     distance.metric("Matris toplamı", format_km(result.distance_meters), border=True)
     time.metric("Örnek süre" if source == DEMO else "Tahmini sürüş", duration, border=True)
     stops.metric("Durak sayısı", str(len(route)), border=True)
+    if driving:
+        metrics[3].metric("Haritadaki güzergâh", format_km(driving.distance_meters), border=True)
+        st.caption("ACO matris toplamını azaltır. Sürüş süresi ve haritadaki güzergâh, Google’ın bütün durak sırası için yaptığı ayrı hesaptır.")
 
     plot, itinerary = st.columns([1.65, 1], gap="large")
     with plot:
@@ -223,6 +239,8 @@ def display_result(run: Run, source: str, places: list[dict] | None) -> None:
         elif places:
             st.iframe(route_map_html(route, places, driving), height=420)
             st.caption("Harita © OpenStreetMap katkıcıları · Duraklar ve yol verisi Google Maps’ten alınmıştır.")
+            if not driving or not driving.polyline:
+                st.warning("Yol çizgisi alınamadı. Kesikli bağlantılar yalnızca ziyaret sırasını gösterir; araç yolu değildir.")
         else:
             st.info("Haritayı çizmek için 15 durağın koordinatları gerekiyor.")
         if source == LIVE:
@@ -237,7 +255,7 @@ def display_result(run: Run, source: str, places: list[dict] | None) -> None:
         for i, stop in enumerate(route):
             leg = "Başlangıç"
             if i:
-                meters = driving.leg_distances[i - 1] if driving else run.distances[route[i - 1]][stop]
+                meters = run.distances[route[i - 1]][stop]
                 leg = format_km(meters)
             rows.append({"Durak": f"{i + 1} · {LOCATIONS[stop]['name']}", "Önceki duraktan": leg})
         st.dataframe(rows, hide_index=True, width="stretch", height=375)
@@ -259,6 +277,8 @@ def display_locations(source: str, api_key: str) -> None:
                 st.error(google_error(error))
         if places:
             for row, place in zip(columns, places):
+                if isinstance(place.get("displayName"), dict):
+                    row["Google adı"] = place["displayName"].get("text", "—")
                 row["Adres"] = place.get("formattedAddress", "—")
                 point = place.get("location", {})
                 row["Enlem"] = point.get("latitude")
@@ -285,13 +305,15 @@ def main() -> None:
     """, unsafe_allow_html=True)
 
     api_key = read_api_key()
+    saved = live_cache.load(PLACE_IDS)
+    cached_ready = "matrix" in saved and "places" in saved
     st.session_state.setdefault("runs", {})
 
     # Kenar çubuğu: veri kaynağı ve ACO parametreleri
     with st.sidebar:
         st.header("Rota ayarları")
         source = st.radio("Veri kaynağı", [DEMO, LIVE])
-        if source == LIVE and not api_key:
+        if source == LIVE and not api_key and not cached_ready:
             st.warning("Canlı kullanım için yerel `.env` dosyasına Google Maps API anahtarı ekle.")
         with st.form("aco_parameters"):
             parameters = ACOParameters(
@@ -302,11 +324,11 @@ def main() -> None:
                 iterations=st.number_input("İterasyon sayısı", min_value=1, max_value=500, value=100, step=1),
                 seed=st.number_input("Rastgelelik tohumu", min_value=0, max_value=999999, value=42, step=1),
             )
-            submitted = st.form_submit_button("Rotayı hesapla", type="primary", width="stretch", disabled=source == LIVE and not api_key)
+            submitted = st.form_submit_button("Rotayı hesapla", type="primary", width="stretch", disabled=source == LIVE and not api_key and not cached_ready)
         if source == LIVE:
-            saved = live_cache.load(PLACE_IDS)
             if saved.get("matrix"):
-                st.caption(f"Google verisi yerel önbellekte ({saved['saved_at']}). ACO ayarlarını değiştirince Google’a yeni istek gitmez.")
+                st.caption(f"Google matrisi yerel önbellekte ({saved.get('saved_at', 'tarih bilinmiyor')}). Matris tekrar istenmez; yeni durak sırasının yol çizgisi ve süresi için bir Google isteği gerekebilir.")
+            if live_cache.CACHE_PATH.exists():
                 if st.button("Google verisini yeniden çek", help="Önbelleği siler. Matris isteği günlük kotadan 225 eleman harcar."):
                     live_cache.clear()
                     st.session_state["runs"].pop(LIVE, None)
@@ -314,6 +336,7 @@ def main() -> None:
 
     # Hesaplama
     if source == LIVE and submitted:
+        st.session_state["runs"].pop(LIVE, None)
         try:
             st.session_state["runs"][LIVE] = run_live(parameters, api_key)
         except GOOGLE_ERRORS as error:
@@ -328,7 +351,7 @@ def main() -> None:
     result_tab, locations_tab, matrix_tab = st.tabs(["Rota ve sonuçlar", "15 durak", "Mesafe matrisi"])
     with result_tab:
         if run:
-            display_result(run, source, live_cache.load(PLACE_IDS).get("places"))
+            display_result(run, source, run.places)
         else:
             st.info("Canlı sürüş matrisini almak ve rotayı oluşturmak için Rotayı hesapla düğmesini kullan.")
     with locations_tab:
